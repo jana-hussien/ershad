@@ -36,7 +36,7 @@ import torch.nn.functional as F
 
 import dataset
 import representations as R
-from e1_e2 import THERMAL_NOISE, ZoneNet, folds, grid_pool, macro_f1
+from e1_e2 import THERMAL_NOISE, ZoneNet, folds, grid_pool, macro_f1, set_geometry, zone_onehot
 from labels import CLASSES, ZONES
 
 N_Z, N_C = len(ZONES), len(CLASSES)
@@ -47,6 +47,7 @@ BOOT = 1000
 BLOCK = 40                                           # bootstrap block: 40 samples = 10 s
 BASE = "count_40"                                    # the input we use now; every Δ is against it
 HEAVY = ("aegnn", "eventmg_style")                   # run in their own notebook (e1_graphs_kaggle.ipynb)
+FLIP = True                                          # left/right mirroring in training; off when registered (--flip)
 
 
 # ---------------------------------------------------------------- spiking network
@@ -103,7 +104,7 @@ class SpikingZoneNet(nn.Module):
                 rates.append(h.mean())
         if rates:
             self.spike_rate = float(torch.stack(rates).mean())
-        return grid_pool(h).view(b, t, -1).mean(1)
+        return grid_pool(h, "event").view(b, t, -1).mean(1)
 
     def forward(self, x):
         return self.head(self.embed(x)).view(-1, N_Z, N_C)
@@ -155,9 +156,8 @@ class GraphZoneNet(nn.Module):
         h = torch.stack([x / self.w, y / self.h, age / R.WINDOW_S, 2 * p - 1], -1)
         for layer in self.layers:
             h = layer(h, idx)
-        cell = (y >= self.row).long() * 3 + (x >= self.cols[0]).long() + (x >= self.cols[1]).long()
-        onehot = F.one_hot(cell, 6).float()                                  # (B, N, 6)
-        pooled = torch.einsum("bnc,bnf->bcf", h, onehot) / onehot.sum(1, keepdim=True).clamp(min=1)
+        onehot = zone_onehot(x, y, self.h, self.w)                           # (B, N, 6), same cells as the CNNs
+        pooled = torch.einsum("bnc,bnf->bcf", h, onehot) / onehot.sum(1, keepdim=True).clamp(min=1e-6)
         return pooled.flatten(1)
 
     def forward(self, pts):
@@ -415,9 +415,8 @@ class EventMGStyle(nn.Module):
             if not self.training:
                 self.comp_stats = (float(present.sum(1).mean()), float(((comp >= 0).float().sum(1) / valid.sum(1).clamp(min=1)).mean()))
         x_px, y_px = feat[..., 0] * self.w, feat[..., 1] * self.h               # 6
-        cell = (y_px >= self.row).long() * 3 + (x_px >= self.cols[0]).long() + (x_px >= self.cols[1]).long()
-        onehot = F.one_hot(cell, 6).float() * valid[..., None]
-        pooled = torch.einsum("bnc,bnf->bcf", hv_out, onehot) / onehot.sum(1, keepdim=True).clamp(min=1)
+        onehot = zone_onehot(x_px, y_px, self.h, self.w) * valid[..., None]  # same cells as the CNNs
+        pooled = torch.einsum("bnc,bnf->bcf", hv_out, onehot) / onehot.sum(1, keepdim=True).clamp(min=1e-6)
         return self.head(pooled.flatten(1)).view(-1, N_Z, N_C)
 
 
@@ -441,7 +440,7 @@ def eventmg_flip(x, m):
 # ---------------------------------------------------------------- thermal + events (extra rows)
 
 def embed(net, x):
-    return grid_pool(net.features(x)) if isinstance(net, ZoneNet) else net.embed(x)
+    return grid_pool(net.features(x), net.view) if isinstance(net, ZoneNet) else net.embed(x)
 
 
 class Hybrid(nn.Module):
@@ -450,7 +449,7 @@ class Hybrid(nn.Module):
 
     def __init__(self, event_net):
         super().__init__()
-        self.thermal, self.event = ZoneNet(1, TH_W, TH_S), event_net
+        self.thermal, self.event = ZoneNet(1, TH_W, TH_S, view="thermal"), event_net
         self.thermal.head, self.event.head = nn.Identity(), nn.Identity()
         self.head = nn.Linear(64 * 6 + 64 * 6, N_Z * N_C)
 
@@ -528,8 +527,8 @@ SPECS["aegnn"].update(micro=AEGNN_MICRO, cpu_on_mps=True, needs=("torch_spline_c
 spec("eventmg_style", "paper", EventMGStyle, eventmg_build,
      lambda x: (x[0].float(), x[1], x[2], x[3].float()), f"{R.EVENTMG_N:,} most recent events × 4", "bag")
 SPECS["eventmg_style"].update(micro=MG_MICRO, flip_fn=eventmg_flip, needs_cuda=("mamba_ssm",))
-spec("thermal", "reference", lambda: ZoneNet(1, TH_W, TH_S), thermal_raw, same, "1 × 24 × 32", "40 ms cache")
-spec("thermal_x2", "reference", lambda: ZoneNet(1, tuple(2 * w for w in TH_W), TH_S), thermal_raw, same,
+spec("thermal", "reference", lambda: ZoneNet(1, TH_W, TH_S, view="thermal"), thermal_raw, same, "1 × 24 × 32", "40 ms cache")
+spec("thermal_x2", "reference", lambda: ZoneNet(1, tuple(2 * w for w in TH_W), TH_S, view="thermal"), thermal_raw, same,
      "1 × 24 × 32", "40 ms cache")
 spec("thermal+snn", "extra", lambda: Hybrid(SpikingZoneNet(2)),
      lambda rec, idx, rng: (thermal_raw(rec, idx, rng), e1(rec, "snn")[idx]),
@@ -573,7 +572,7 @@ def batches(recs, s, rows, batch, rng, train, width):
             ys.append(recs[r]["y"][idx])
         x = tuple(np.concatenate(v) for v in zip(*xs)) if isinstance(xs[0], tuple) else np.concatenate(xs)
         y = np.concatenate(ys)
-        if train:  # mirror left/right: flip the input and swap the left and right zone labels
+        if train and FLIP:  # mirror left/right: flip the input and swap the left and right zone labels
             m = rng.random(len(y)) < 0.5
             x, y = (s["flip_fn"](x, m) if "flip_fn" in s else flip(x, m, s["graph"], width)), y.copy()
             y[m] = y[m][:, ::-1]
@@ -701,7 +700,10 @@ def summarize(t, preds, draws):
 # ---------------------------------------------------------------- main
 
 def load(args):
-    recs = dataset.load_all(args.cache, history=HISTORY, every=args.every)
+    recs = dataset.load_all(args.cache, history=HISTORY, every=args.every, register=args.register)
+    set_geometry(recs[0]["reg"])
+    global FLIP
+    FLIP = args.flip == "on" or (args.flip == "auto" and recs[0]["reg"] is None)
     if args.recordings:
         recs = [r for r in recs if r["name"] in args.recordings.split(",")]
     for r in recs:
@@ -747,7 +749,8 @@ def report(out, recs, models, t, P, rows_all, groups, args, costs, rates, seeds_
     md = ["# E1: event representation", "",
           f"Recordings: {', '.join(f'{r['name']} ({len(r['y'])})' for r in recs)}; {len(t)} test samples × 3 zones. "
           f"Task: clear / person / furniture / other per zone. Split: {split_note}. "
-          f"Seeds finished: {seeds_done} of {args.seeds}; {args.epochs} epochs; device {device}.",
+          f"Seeds finished: {seeds_done} of {args.seeds}; {args.epochs} epochs; device {device}. "
+          f"Registration: {getattr(args, 'register', 'none')}; left/right flips: {'on' if FLIP else 'off'}.",
           f"Brackets: 95% CI from resampling 10 s blocks within each test recording ({BOOT} draws). "
           f"Δ F1 is paired against `{BASE}` (the input used so far): ✓ = CI above 0 (better), ✗ = below 0.", ""]
     head = ("| Input | Source | Network input | Macro F1 (main) | Δ F1 vs count_40 | Zones correct | "
@@ -868,6 +871,12 @@ def main():
     ap.add_argument("--recordings", default="", help="comma-separated; default all in --cache")
     ap.add_argument("--max-samples", type=int, default=0, help="first N samples per recording (testing)")
     ap.add_argument("--smoke", action="store_true", help="1 seed, 1 epoch, 24 samples: checks every model runs")
+    ap.add_argument("--flip", choices=("auto", "on", "off"), default="auto",
+                    help="left/right mirroring in training. auto = off when registered: the thermal and event "
+                    "cameras sit on opposite sides, so mirroring both images breaks their alignment and the zones")
+    ap.add_argument("--register", default="m2dgr", help="registration.py rig: 'm2dgr' = full thermal view, events "
+                    "mapped into it, zones = the label camera's thirds seen in it (SURA-style); 'm2dgr_rgbview' = "
+                    "everything cut to the label camera's view; 'none' = each sensor's own view (the old setup)")
     args = ap.parse_args()
     if args.smoke:
         args.seeds, args.epochs, args.max_samples = 1, 1, args.max_samples or 24

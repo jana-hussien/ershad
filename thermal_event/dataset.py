@@ -10,13 +10,16 @@ from labels import CLASSES, ZONES
 EVENT_SCALE = float(np.log1p(255.0))  # counts are stored capped at 255; a Python float keeps float32
 
 
-def load_recording(cache_dir, history=1, every=1):
+def load_recording(cache_dir, history=1, every=1, reg=None):
     """One recording: simulated thermal, the 40 ms event frame(s) before each sample, labels, motion.
 
     history > 1 also returns "hist": the last `history` 40 ms bins before each sample, oldest first,
     shape (n, history, 2, h, w); bins before the recording started are zero.
     every > 1 keeps only samples whose index is a multiple of `every` (every=2: 2 per second instead of 4;
-    neighbouring samples 0.25 s apart are nearly identical, and this halves memory)."""
+    neighbouring samples 0.25 s apart are nearly identical, and this halves memory).
+    reg: a registration.Registration (geometry for zones and joins; kept as rec["reg"]). Events always stay
+    native. Thermal stays as stored, unless the rig puts it in another camera's view (m2dgr_rgbview): then
+    from the cache's full-resolution "thermal_reg" if built, else resampled from the stored 24 x 32."""
     cache_dir = Path(cache_dir)
     meta = json.loads((cache_dir / "meta.json").read_text())
     s = np.load(cache_dir / "samples.npz")
@@ -49,27 +52,56 @@ def load_recording(cache_dir, history=1, every=1):
         hit = (want >= first) & (want < first + len(bins))
         hist[hit] = bins[want[hit] - first]
 
+    thermal = s["thermal"][idx].astype(np.float32)
+    if reg is not None and not reg.thermal_is_ref:
+        if "thermal_reg" in s.files and s["thermal_reg_rig"].item() == reg.key:
+            thermal = s["thermal_reg"][idx].astype(np.float32)
+        else:
+            if not _warned.get(reg.key):
+                print(f"note: {cache_dir.name} has no full-resolution registered thermal for {reg.key}; resampling "
+                      f"the stored 24 x 32 (about 20 x 15 real pixels in view). add_registered_thermal.py fixes this.")
+                _warned[reg.key] = True
+            thermal = reg.thermal_from_cache(thermal)
+
     rec = {
         "name": cache_dir.name,
         "t": s["t"][idx],
         "dir": cache_dir,
         "sample": idx,                                    # index in samples.npz
-        "thermal": s["thermal"][idx].astype(np.float32),  # (n, 24, 32), noise-free; noise is added in training
+        "thermal": thermal,                               # (n, 24, 32), noise-free; noise is added in training
         "hist": hist,                                     # (n, history, 2, h, w) counts, darker/brighter
         "y": y[idx], "near": near[idx],
         "gyro": np.linalg.norm(s["gyro"][idx], axis=1),   # rad/s, for the still/moving split
     }
+    rec["reg"] = reg                                  # the models' zones and joins use its geometry
     rec["events"] = rec["hist"][:, -1]                # (n, 2, h, w): the 40 ms bin before each sample
     if history == 1:
         del rec["hist"]
     return rec
 
 
-def load_all(cache_root, history=1, every=1):
+_warned = {}
+
+
+
+def make_registration(rig, cache_root, z0=None):
+    """A Registration for the caches in cache_root (event size from their meta.json), or None for 'none'."""
+    if rig in (None, "", "none"):
+        return None
+    import registration
+    d = next(d for d in sorted(Path(cache_root).expanduser().iterdir()) if (d / "meta.json").exists())
+    h, w = json.loads((d / "meta.json").read_text())["event_shape"]
+    return registration.Registration(rig, z0 or registration.Z0, (h, w))
+
+
+def load_all(cache_root, history=1, every=1, register="none"):
     dirs = sorted(d for d in Path(cache_root).expanduser().iterdir() if (d / "meta.json").exists())
     if not dirs:
         raise SystemExit(f"no complete caches in {cache_root}")
-    return [load_recording(d, history, every) for d in dirs]
+    reg = make_registration(register, cache_root)
+    if reg is not None:
+        print(reg.report())
+    return [load_recording(d, history, every, reg) for d in dirs]
 
 
 def load_e1(e1_dir, rec, keys):

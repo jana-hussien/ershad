@@ -9,9 +9,9 @@
 #SBATCH --mem=64G
 set -euo pipefail
 source "$E1_HOME/config.sh"
-OUT="$RUN/results/e1_all"
+OUT="$RESULTS/e1_all"
 mkdir -p "$OUT/runs"
-for d in "$RUN"/results/*/runs; do
+for d in "$RESULTS"/*/runs; do
   case "$d" in */smoke/*|*/e1_all/*) continue ;; esac
   cp -n "$d"/*.npz "$OUT/runs/" 2>/dev/null || true
 done

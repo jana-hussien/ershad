@@ -96,6 +96,8 @@ def main():
     ap.add_argument("--dataset", choices=sorted(bag_io.DATASETS), default="m2dgr")
     ap.add_argument("--yolo", default="yolov8m.pt", help="YOLO weights (needs ultralytics)")
     ap.add_argument("--conf", type=float, default=0.1, help="lowest box confidence to store")
+    ap.add_argument("--register", default="none", help="also store thermal rendered in another camera's view "
+                    "(registration.py), at full 24 x 32 resolution: only needed for --register m2dgr_rgbview")
     args = ap.parse_args()
 
     out = Path(args.out).expanduser()
@@ -134,12 +136,19 @@ def main():
 
         print("simulating thermal ...")
         thermal = np.zeros((len(a_t),) + simulate.THERMAL_SIZE[::-1], np.float16)
+        thermal_reg, reg = thermal.copy(), None
+        if args.register != "none":
+            import registration
+            reg = registration.Registration(args.register)
+            maps = reg.thermal_maps()
         pos = {f: i for i, f in enumerate(a_idx)}
         raw_dtype = None
         for f, _, img in bag_io.iter_images(args.bag, T["thermal"], keep=set(pos)):
             if img is not None:
                 raw_dtype = str(img.dtype)
                 thermal[pos[f]] = simulate.thermal_to_mlx(img, noise_std=0)
+                if reg is not None:
+                    thermal_reg[pos[f]] = simulate.thermal_to_mlx_registered(img, maps)
 
         print("auto-labelling RGB with YOLO ...")
         from ultralytics import YOLO
@@ -167,8 +176,9 @@ def main():
                                      *sorted(box_rows, key=lambda r: r[0])])
         with open(part / "labels.csv", "w", newline="") as f:
             csv.writer(f).writerows([["sample", "zone", "label", "near"], *sorted(label_rows)])
+        extra = dict(thermal_reg=thermal_reg, thermal_reg_rig=np.array(reg.key)) if reg is not None else {}
         np.savez_compressed(part / "samples.npz", t=a_t, thermal=thermal, rgb_offset=rgb_dt,
-                            gyro=gyro[imu_idx], ev_bin=ev_bin)
+                            gyro=gyro[imu_idx], ev_bin=ev_bin, **extra)
 
         meta = {
             "bag": Path(args.bag).name, "dataset": args.dataset, "duration_s": dur, "samples": len(a_t),

@@ -102,3 +102,27 @@ scp -r <andrewid>@gpujobs.qatar.cmu.edu:/data1/<andrewid>/e1_run/results/e1_all 
 Data: M2DGR recordings indoors with normal light: room ×3, hall ×5, lift ×4, door ×2 (only the
 indoor part of the two door recordings: door_01 62-360 s, door_02 from 52 s). 4 samples per second (every frame). The test holds out one place type at a
 time (room / hall / door / lift). One training run per model.
+
+## E1 rerun + E2 with registration (Dec 2026)
+
+After the E1 run above has built all 14 recordings (no new downloads needed):
+```bash
+cd ershad/thermal_event/deepnet && git pull && bash run_registered.sh     # inside tmux
+```
+It submits the E1 smoke test, the six E1 training groups and the merge, and (after the smoke test) the E2
+smoke test, three E2 seeds as parallel jobs, and the E2 report. Everything goes to
+`/data1/$USER/e1_run/results_registered/`; the old unregistered results stay in `results/`.
+
+When E2 is done, pick its best model and run the ablations (no registration, join at 12 × 16, thermal cut
+to the label view; the last one downloads each bag once more for full-resolution thermal):
+```bash
+MODEL=e2_learned_down bash run_ablations.sh
+```
+
+Rough times (from the E1 run's 6-15 h per group of ~10 image models, 1 seed; check the first E2 log):
+| Job | Per seed | Wall time |
+|---|---|---|
+| E2, 10 models | ~6-15 h (~10 h typical) | ~6-15 h with the 3 seeds in parallel; ~1-2 days if they run one after another |
+| E1 rerun, 6 groups | 6-15 h per group | ~1-1.5 days (4 groups at a time) |
+| Each ablation (3 models) | ~2-4 h | ~6-12 h for 3 seeds; rgbview also waits for its downloads (1-8 h) |
+E2 and the E1 rerun compete for GPU slices; with 7 slices free everything runs at once.

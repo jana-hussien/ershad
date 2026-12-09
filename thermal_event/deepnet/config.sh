@@ -9,6 +9,8 @@ fi
 ENV_NAME=${ENV_NAME:-NONE}
 
 RUN=/data1/$ANDREWID/e1_run                       # everything lives here: code, data, results, logs
+RESULTS=$RUN/results_registered                   # training output since registration.py (the old,
+                                                  # unregistered runs stay in $RUN/results; never mixed)
 PY=/data1/$ANDREWID/.conda/envs/$ENV_NAME/bin/python
 PIP=/data1/$ANDREWID/.conda/envs/$ENV_NAME/bin/pip
 RCLONE=$HOME/bin/rclone

@@ -12,7 +12,7 @@ The file names use the numbering from the initial experiment (25/10 slides), not
 | E1 (`e1_e2.py`) | Thermal alone, events alone | Baselines |
 | E2 (`e1_e2.py`) | Late blend: average the two sensors' predictions | "Late average" baseline, and late fusion in E3 |
 
-The new E1 (event representation) is `e1_representations.py`; see [E1](#e1-event-representation) below. Nothing for the new E2 (resolution) or E3 (fusion method) exists yet. The plan itself is in [`../experimental_plan/main.tex`](../experimental_plan/main.tex); the E1 list there is older than the 15/11 slides, which this code follows.
+The new E1 (event representation) is `e1_representations.py`; see [E1](#e1-event-representation) below. The new E2 (resolution) is `e2_resolution.py`; see [E2](#e2-the-resolution-problem) and [Registration](#registration-zones-and-joins-from-the-cameras-geometry). Nothing for the new E3 (fusion method) exists yet. The plan itself is in [`../experimental_plan/main.tex`](../experimental_plan/main.tex); the E1 list there is older than the 15/11 slides, which this code follows.
 
 ## What's in this folder
 
@@ -160,6 +160,62 @@ python e1_representations.py --cache cache --e1-cache e1_cache --out results/e1
 ```
 
 Main metric is per-zone macro F1; `summary.md` also reports the paired difference against `count_40` (the input used so far), % zones correct, missed obstacles (zone called clear when it isn't), per-class and per-place F1, parameters, MFLOPs and CPU ms.
+
+## Registration: zones and joins from the cameras' geometry
+
+`registration.py`. On M2DGR the three cameras sit side by side with different views: thermal 17 cm left (90° wide), RGB in the middle (56° wide, from its intrinsics; the labels come from it), events 17 cm right (65° wide). So the thermal image's "left third" was a different patch of the world than the label's left third.
+
+**No image is resampled for the inputs.** Thermal stays as stored (its full view) and every event input keeps its native size (320 × 240 on M2DGR, all 320 × 320 on the device). The geometry (`--register m2dgr`, the default in `e1_representations.py` and `e2_resolution.py`) is used in three places:
+- **Zones, SURA-style**: each model pools over the label camera's thirds × halves *as they fall in its own sensor's image*. On M2DGR they cover 36% of the thermal image and 63% of the event image; the rest is context the convolutions still see.
+- **Joins**: where an E2 model joins its branches, the event features are placed on the thermal grid (mean over each thermal cell's footprint), plus a coverage channel (share of the cell the event camera sees; 50% of the thermal image on M2DGR), so the network can tell "not seen" from "nothing moved".
+- **Shrink at input**: each thermal pixel gets the events that fell on its footprint (counts summed, time-surface ages by minimum).
+
+Other settings: `--register none` (the old behaviour: every image's own thirds) and `--register m2dgr_rgbview` (thermal cut to the label camera's view, for the context ablation; full resolution needs `add_registered_thermal.py`). The `device` rig is to be filled in after calibration (MLX90640 lens: 55° or 110°; GenX320 lens; spacing); its labels come into the thermal view through the handheld-camera homography.
+
+**Left/right flips are off when registered** (`--flip auto`): the thermal and event cameras are on opposite sides, so mirroring both images moves them apart (~2 cells at the join on M2DGR) and mirrors zones that are not symmetric.
+
+Numbers and why:
+- **Exact at Z0 = 2 m**: one fixed mapping is exact at one distance only (parallax). The error grows with \|1/Z − 1/Z0\|; for obstacles from 1 m to far away the worst case is smallest at Z0 = 2 m. On M2DGR: up to 0.93 of a 6 × 8 cell between thermal and events (34 cm apart), 0.46 between thermal and labels; on a wearable with sensors ~3 cm apart, ~0.1.
+- **Event intrinsics from the paper's 65.2° × 51.3° FOV** (pinhole, centred): M2DGR publishes none, and its extrinsics look nominal, so this is rough registration, as agreed on 29/11.
+- **k × k samples per cell** for placement, k from the footprint so no source cell is skipped.
+
+`python registration.py --figure fig.png --recording room_01 --sample 125` prints coverage and misalignment and draws both native images with the label zones and YOLO boxes moved into them.
+
+**Zone pooling** (`e1_e2.grid_pool`): exact area weights. Before, `tensor_split` cut a 6 × 8 map's 8 columns 3 / 3 / 2, so the right zone was 25% narrower than the label's right third.
+
+## E2: the resolution problem
+
+How should the 24 × 32 thermal image be joined with the native event input? The event input (the E1 winner, `--event-input`, default `fixed_n_200k`) and the fusion (concat) stay fixed, and MFLOPs are reported. Every fusion model shares the thermal stem (E1's thermal CNN minus its last layer, 64 × 6 × 8), joins at 6 × 8 (+ coverage channel), then one shared conv (129 → 64) and the zone head. Only the event side changes:
+
+| Model | Plan option (cite) | Event side |
+|---|---|---|
+| `e2_shrink_input` | Shrink events at the input (EFI-Net) | events summed onto thermal's 24 × 32 at the input, then the same layers as thermal |
+| `e2_learned_down` | Learned downsampling (MCFNet's learned resizing, adapted to shrink events: slide 63) | three stride-2 convs + one 5 × 5 stride-5 conv (total stride 40), then placed on 6 × 8 |
+| `e2_resizer` | Extra: a standalone learned resizer (Talebi & Milanfar, ICCV 2021) | the shrink-at-input sum + a learned correction computed at full resolution, then as shrink_input |
+| `e2_msad` | Fuse where sizes match (MSAD) | event stages at strides 10, 20, 40, joined into the thermal stream at 24 × 32, 12 × 16 and 6 × 8 |
+| `e2_common_grid` | Common low-res grid | E1's event CNN to stride 16 (15 × 20), then a fixed area resample onto thermal's 6 × 8 |
+| `e2_inflate_thermal` | Extra: the other direction (MCFNet's own: enlarge the low-res sensor) | thermal enlarged onto the event grid; both branches at event resolution; zones of the event view |
+
+References trained alongside: `thermal`, `thermal_x2`, the event input alone, and `e2_zone_concat` (both full E1 CNNs joined after pooling to the zones, so no spatial join). Late average and oracle come from the thermal and event models. Same recipe, folds, metrics and CIs as E1; Δ columns are paired against `thermal` and against `e2_zone_concat`.
+
+Numbers and why:
+- **Join at 6 × 8** (each cell ≈ 11° of the thermal view): the deepest map E1's thermal CNN has before the zone head, so both branches have learned features first ("mid" fusion, the plan's concat); also where misregistration hurts least and concat is cheapest. Ablation: `--join 12x16`.
+- **Thermal stem = E1's first four layers**, **shared conv replaces E1's fifth**, **event widths = E1's (16, 32, 64, 64)**: a fused model differs from the baselines only in what E2 tests.
+- **Learned-down total stride 40** (2 × 2 × 2 × 5): each output cell is then about one thermal cell of the world (≈ 8° vs 11°), so the network does the size reduction and the fixed placement only corrects geometry. A 5 × 5 kernel at stride 5 covers each input once. For `--join 12x16`: 2 × 2 × 5.
+- **Common grid at stride 16** (E1's event CNN): the fixed resample does the remaining ~2.5× reduction, which is what separates it from learned-down.
+- **MSAD strides 10 / 20 / 40**: the event cells closest in size to thermal's 24 × 32 / 12 × 16 / 6 × 8 cells.
+- **Resizer n = 16, r = 1**: the paper's small setting.
+- **Coverage channel**: event features are 0 where the event camera sees nothing; the channel says so.
+- **3 seeds**, E1's recipe unchanged (30 epochs, AdamW 1e-3, cosine, batch 32, class weights; flips off when registered), 10 s bootstrap blocks.
+
+Parameters: thermal 102 k; shrink, common grid, inflate 200 k; resizer 207 k; zone concat 204 k; MSAD 249 k; learned-down 266 k (its 5 × 5 layer alone has 102 k).
+
+```bash
+python e2_resolution.py --cache cache --e1-cache e1_cache --out results/e2 --split place   # E1 winner
+python e2_resolution.py --cache cache --out results/e2_count40 --event-input count_40       # no e1 cache needed
+```
+
+On DeepNet: `bash run_registered.sh` (E1 rerun + E2, seeds in parallel, into `results_registered/`), then `MODEL=<best E2 model> bash run_ablations.sh` (no registration, join 12 × 16, thermal cut to the label view).
 
 ## Building a cache from a raw bag (only if needed)
 

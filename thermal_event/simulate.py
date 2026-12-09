@@ -34,6 +34,17 @@ def thermal_to_mlx(img, noise_std=0.01, rng=None):
     return small
 
 
+def thermal_to_mlx_registered(img, maps):
+    """Like thermal_to_mlx (no noise), but for the reference view: maps = Registration.thermal_maps(), the
+    raw-pixel position of each point of an 8x-finer 24 x 32 grid laid over the reference camera's view.
+    Renders that fine grid from the raw frame (bilinear), then area-averages it to 32 x 24, so each output
+    pixel averages the raw pixels its patch of the world covers (what a narrower-lens MLX90640 would see)."""
+    scale = 65535.0 if img.dtype == np.uint16 else 255.0
+    fine = cv2.remap(img.astype(np.float32) / scale, maps[0], maps[1], cv2.INTER_LINEAR,
+                     borderMode=cv2.BORDER_REPLICATE)
+    return cv2.resize(fine, THERMAL_SIZE, interpolation=cv2.INTER_AREA)
+
+
 def bin_events(events, factor=None):
     """Coarser pixel grid; timestamps stay exact. Returns (x, y, width, height)."""
     factor = factor or max(1, events.width // EVENT_WIDTH)

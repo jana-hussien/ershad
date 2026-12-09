@@ -9,7 +9,7 @@
 set -uo pipefail
 export E1_HOME="$(cd "$(dirname "$0")" && pwd)"
 source "$E1_HOME/config.sh"
-mkdir -p "$RUN"/{bags,logs,results}
+mkdir -p "$RUN"/{bags,logs,results} "$RESULTS"
 export NAME="" MODELS="" REC="" SMOKE=0   # passed to the jobs through the environment (--export=ALL)
 
 sub() {  # sub LOGNAME SBATCH_FILE [sbatch options...] -> job id
@@ -57,4 +57,4 @@ MERGE=$(sub merge merge.sbatch --dependency="$MDEP")
 echo "merge: job $MERGE"
 echo
 echo "$(date) ALL SUBMITTED. Watch with:  squeue -u $ANDREWID   and   ls $RUN/logs"
-echo "Final results: $RUN/results/e1_all/summary.md"
+echo "Final results: $RESULTS/e1_all/summary.md"

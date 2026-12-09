@@ -38,10 +38,89 @@ BOOT = 1000
 
 # ---------------------------------------------------------------- models
 
-def grid_pool(x, rows=2, cols=3):
-    """Average over a rows x cols grid (works for any size, unlike adaptive pooling on Apple GPUs)."""
-    cells = [c.mean((2, 3)) for r in torch.tensor_split(x, rows, 2) for c in torch.tensor_split(r, cols, 3)]
-    return torch.stack(cells, -1).flatten(1)
+_AREA = {}
+
+
+def area_weights(n, k, device, dtype):
+    """(k, n) matrix: row j averages the part of n pixels that falls in [j n/k, (j+1) n/k), splitting a
+    pixel that straddles a border by its overlap. So each of the k parts is exactly 1/k of the width,
+    whatever n is (tensor_split would give 8 -> 3/3/2: a right zone 25% narrower than its label's third)."""
+    key = (n, k, str(device), dtype)
+    if key not in _AREA:
+        edges = torch.arange(k + 1, dtype=torch.float64) * n / k
+        px = torch.arange(n, dtype=torch.float64)
+        ov = (torch.minimum(px[None] + 1, edges[1:, None]) - torch.maximum(px[None], edges[:-1, None])).clamp(min=0)
+        _AREA[key] = (ov / (n / k)).to(device=device, dtype=dtype)
+    return _AREA[key]
+
+
+def area_pool(x, hw):
+    """Exact area average of (b, c, H, W) onto an hw grid (any sizes; plain matmuls, so it also runs on
+    Apple GPUs, where adaptive pooling with sizes that don't divide fails)."""
+    wr = area_weights(x.shape[2], hw[0], x.device, x.dtype)
+    wc = area_weights(x.shape[3], hw[1], x.device, x.dtype)
+    return torch.einsum("bchw,rh,kw->bcrk", x, wr, wc)
+
+
+_GEOM, _CACHE = None, {}
+
+
+def set_geometry(reg):
+    """reg: a registration.Registration (or None = every sensor sees the same view, zones = its thirds).
+    Decides the zones each model pools over (the label camera's thirds as seen in that sensor's own
+    image; the rest of the image is context) and how one branch's features are placed on another's grid
+    when they are joined."""
+    global _GEOM
+    _GEOM = reg
+    _CACHE.clear()
+
+
+def zone_membership(view, h, w, device="cpu", dtype=torch.float32):
+    """(6, h * w): fraction of each cell of an h x w map over `view`'s image in each zone (rows:
+    top-left, top-centre, ..., bottom-right)."""
+    key = ("zones", view, h, w, str(device), dtype)
+    if key not in _CACHE:
+        if _GEOM is None:
+            wr = area_weights(h, 2, "cpu", torch.float64) * (h / 2)       # fraction of each row in each half
+            wc = area_weights(w, 3, "cpu", torch.float64) * (w / 3)
+            m = torch.einsum("rh,kw->rkhw", wr, wc).reshape(6, h * w)
+        else:
+            m = torch.as_tensor(_GEOM.zone_membership(view, h, w), dtype=torch.float64)
+        _CACHE[key] = m.to(device=device, dtype=dtype)
+    return _CACHE[key]
+
+
+def grid_pool(x, view):
+    """Average a (b, c, h, w) map over each of the 6 zone cells of its view. Returns (b, c * 6),
+    channel-major, cells row by row."""
+    m = zone_membership(view, x.shape[2], x.shape[3], x.device, x.dtype)
+    m = m / m.sum(1, keepdim=True).clamp(min=1e-12)
+    return torch.einsum("bcp,zp->bcz", x.flatten(2), m).flatten(1)
+
+
+def zone_onehot(x, y, h, w, view="event"):
+    """Point inputs: (B, N) pixel coordinates on an h x w image -> (B, N, 6) zone membership, so graph
+    models pool over the same zone cells as the CNNs."""
+    m = zone_membership(view, h, w, x.device, torch.float32)
+    return m[:, y.long().clamp(0, h - 1) * w + x.long().clamp(0, w - 1)].permute(1, 2, 0)
+
+
+def place(x, src_view, dst_view, dst_hw):
+    """Put a (b, c, h, w) feature map from src_view's image onto an dst_hw grid over dst_view's image:
+    each output cell = mean of the source over the cell's footprint (k x k bilinear samples). Returns
+    (placed, coverage), coverage (1, 1, *dst_hw) = share of each cell the source sees (0 outside it).
+    Without geometry, or within one view: exact area resample, coverage 1."""
+    if _GEOM is None or src_view == dst_view:
+        return area_pool(x, dst_hw), torch.ones((1, 1) + tuple(dst_hw), device=x.device, dtype=x.dtype)
+    key = ("grid", src_view, dst_view, tuple(x.shape[2:]), tuple(dst_hw), str(x.device), x.dtype)
+    if key not in _CACHE:
+        g, k = _GEOM.sampling_grid(src_view, tuple(x.shape[2:]), dst_view, tuple(dst_hw))
+        g = torch.as_tensor(g, device=x.device, dtype=x.dtype)[None]
+        cov = torch.nn.functional.avg_pool2d(((g.abs() <= 1).all(-1)).to(x.dtype)[:, None], k)
+        _CACHE[key] = (g, k, cov)
+    g, k, cov = _CACHE[key]
+    y = torch.nn.functional.grid_sample(x, g.expand(x.shape[0], -1, -1, -1), align_corners=False)
+    return torch.nn.functional.avg_pool2d(y, k), cov
 
 
 def conv_block(i, o, stride):
@@ -51,8 +130,9 @@ def conv_block(i, o, stride):
 class ZoneNet(nn.Module):
     """Small CNN; pooled to a 2x3 grid so left/center/right stay spatially separate, then 3 zone heads."""
 
-    def __init__(self, in_ch, widths, strides):
+    def __init__(self, in_ch, widths, strides, view="event"):
         super().__init__()
+        self.view = view                        # whose image this network sees (for its zones)
         layers, c = [], in_ch
         for w, s in zip(widths, strides):
             layers.append(conv_block(c, w, s))
@@ -61,12 +141,12 @@ class ZoneNet(nn.Module):
         self.head = nn.Linear(c * 6, N_Z * N_C)
 
     def forward(self, x):
-        return self.head(grid_pool(self.features(x))).view(-1, N_Z, N_C)
+        return self.head(grid_pool(self.features(x), self.view)).view(-1, N_Z, N_C)
 
 
 def make_model(kind):
     if kind == "thermal":  # 1 x 24 x 32 -> 6 x 8
-        return ZoneNet(1, (16, 32, 64, 64, 64), (1, 2, 1, 2, 1))
+        return ZoneNet(1, (16, 32, 64, 64, 64), (1, 2, 1, 2, 1), view="thermal")
     # events: 2 x 240 x 320; strided convs are the learned downsampling (MSAD/MCFNet-style) -> 15 x 20
     return ZoneNet(2, (16, 32, 64, 64, 64), (2, 2, 2, 2, 1))
 

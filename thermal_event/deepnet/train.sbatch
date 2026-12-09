@@ -17,6 +17,6 @@ if [ "${SMOKE:-0}" = 1 ]; then          # 24 samples of the 3 old recordings, 1 
 fi
 echo "$(date) training $NAME on $(hostname): $MODELS"
 nvidia-smi --query-gpu=name,memory.total --format=csv || true
-$PY e1_representations.py --cache "$RUN/cache" --e1-cache "$RUN/e1" --out "$RUN/results/$NAME" \
+$PY e1_representations.py --cache "$RUN/cache" --e1-cache "$RUN/e1" --out "$RESULTS/$NAME" \
   --split place --every "$EVERY" --seeds 1 --models "$MODELS" $EXTRA
 echo "$(date) TRAIN OK $NAME"
