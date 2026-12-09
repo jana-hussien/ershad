@@ -12,6 +12,7 @@ export E1_HOME="$(cd "$(dirname "$0")" && pwd)"
 source "$E1_HOME/config.sh"
 [ -n "${MODEL:-}" ] || { echo "set MODEL=<best E2 model>, e.g. MODEL=e2_learned_down bash run_ablations.sh"; exit 1; }
 cp "$E1_HOME"/../*.py "$RUN/code/"
+$PY -c "import scipy" 2>/dev/null || $PIP install -q scipy   # registration.py needs it
 export NAME="" MODELS="" SMOKE=0 EV_INPUT=${EV_INPUT:-fixed_n_200k} OUTNAME="" ONLY_SEED="" E2_ARGS="" REC=""
 sub() { local name=$1 file=$2; shift 2
   sbatch --parsable --export=ALL --mcs-label="$MCS_LABEL" --job-name="$name" \

@@ -9,6 +9,7 @@ export E1_HOME="$(cd "$(dirname "$0")" && pwd)"
 source "$E1_HOME/config.sh"
 mkdir -p "$RUN/logs" "$RESULTS"
 cp "$E1_HOME"/../*.py "$RUN/code/"
+$PY -c "import scipy" 2>/dev/null || $PIP install -q scipy   # registration.py needs it
 missing=""; for rec in $OLD $NEW; do [ -f "$RUN/e1/$rec/meta.json" ] || missing="$missing $rec"; done
 [ -z "$missing" ] || { echo "E1 inputs not built for:$missing. Run run_all.sh first."; exit 1; }
 export NAME="" MODELS="" SMOKE=0 EV_INPUT=${EV_INPUT:-fixed_n_200k} OUTNAME="" ONLY_SEED="" E2_ARGS=""
