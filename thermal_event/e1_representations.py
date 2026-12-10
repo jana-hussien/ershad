@@ -746,8 +746,9 @@ def report(out, recs, models, t, P, rows_all, groups, args, costs, rates, seeds_
 
     fmt = lambda v: f"{v[0]:.3f} [{v[1]:.3f}, {v[2]:.3f}]"
     pct = lambda v: f"{100 * v[0]:.1f}% [{100 * v[1]:.1f}, {100 * v[2]:.1f}]"
+    rec_list = ", ".join(f"{r['name']} ({len(r['y'])})" for r in recs)   # (nested same quotes need Python 3.12)
     md = ["# E1: event representation", "",
-          f"Recordings: {', '.join(f'{r['name']} ({len(r['y'])})' for r in recs)}; {len(t)} test samples × 3 zones. "
+          f"Recordings: {rec_list}; {len(t)} test samples × 3 zones. "
           f"Task: clear / person / furniture / other per zone. Split: {split_note}. "
           f"Seeds finished: {seeds_done} of {args.seeds}; {args.epochs} epochs; device {device}. "
           f"Registration: {getattr(args, 'register', 'none')}; left/right flips: {'on' if FLIP else 'off'}.",

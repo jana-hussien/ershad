@@ -301,10 +301,11 @@ def report(out, recs, models, ev_name, t, P, rows_all, groups, costs, args, seed
         cost_of["late average"] = tuple(a + b for a, b in zip(costs["thermal"], costs[ev_name]))
     fmt = lambda v: f"{v[0]:.3f} [{v[1]:.3f}, {v[2]:.3f}]"
     pct = lambda v: f"{100 * v[0]:.1f}% [{100 * v[1]:.1f}, {100 * v[2]:.1f}]"
+    rec_list = ", ".join(f"{r['name']} ({len(r['y'])})" for r in recs)   # (nested same quotes need Python 3.12)
     md = ["# E2: the resolution problem", "",
           f"Event input (fixed, E1 winner): `{ev_name}`, at its native size. Fusion (fixed): event features placed "
           f"on thermal's {FUSE_HW[0]} × {FUSE_HW[1]} grid, concat (+ coverage), conv(129 → 64), the zone head.",
-          f"Recordings: {', '.join(f'{r['name']} ({len(r['y'])})' for r in recs)}; {len(t)} test samples × 3 zones. "
+          f"Recordings: {rec_list}; {len(t)} test samples × 3 zones. "
           f"Split: {split_note}. Seeds finished: {seeds_done} of {args.seeds}; {args.epochs} epochs; device {device}. "
           f"Registration: {args.register}; flips: {'on' if E1.FLIP else 'off'}; join at {args.join}.",
           f"Brackets: 95% CI from resampling 10 s blocks within each test recording ({E1.BOOT} draws). "
