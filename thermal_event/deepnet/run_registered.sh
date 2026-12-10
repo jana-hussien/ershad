@@ -4,6 +4,7 @@
 #   cd ershad/thermal_event/deepnet && git pull && bash run_registered.sh
 # Submits: E1 smoke -> E1 training groups -> E1 merge, and E2 smoke -> 3 E2 seeds in parallel -> E2 report.
 # Results in $RESULTS (results_registered), never mixed with the old runs. Safe to run again.
+# E2_ONLY=1 bash run_registered.sh: skip E1 (e.g. when run_all.sh is already training it).
 set -uo pipefail
 export E1_HOME="$(cd "$(dirname "$0")" && pwd)"
 source "$E1_HOME/config.sh"
@@ -18,15 +19,19 @@ sub() {  # sub LOGNAME SBATCH_FILE [sbatch options...] -> job id
   sbatch --parsable --export=ALL --mcs-label="$MCS_LABEL" --job-name="$name" \
     --output="$RUN/logs/$name-%j.out" --error="$RUN/logs/$name-%j.err" "$@" "$E1_HOME/$file"
 }
-NAME=smoke MODELS=all SMOKE=1
-SMOKE_ID=$(sub e1_smoke train.sbatch --time=02:00:00) || exit 1
-SMOKE=0; TRAINS=()
-for g in "${TRAIN_GROUPS[@]}"; do
-  NAME=${g%%:*} MODELS=${g#*:}
-  id=$(sub "e1_$NAME" train.sbatch --dependency="afterok:$SMOKE_ID") && TRAINS+=("$id")
-done
-MERGE=$(sub e1_merge merge.sbatch --dependency="afterany:$(IFS=:; echo "${TRAINS[*]}")")
-SMOKE=1; S2=$(sub e2_smoke e2.sbatch --time=01:00:00 --dependency="afterok:$SMOKE_ID"); SMOKE=0
+if [ "${E2_ONLY:-0}" = 1 ]; then
+  SMOKE_ID=""; TRAINS=(); MERGE="(skipped)"
+else
+  NAME=smoke MODELS=all SMOKE=1
+  SMOKE_ID=$(sub e1_smoke train.sbatch --time=02:00:00) || exit 1
+  SMOKE=0; TRAINS=()
+  for g in "${TRAIN_GROUPS[@]}"; do
+    NAME=${g%%:*} MODELS=${g#*:}
+    id=$(sub "e1_$NAME" train.sbatch --dependency="afterok:$SMOKE_ID") && TRAINS+=("$id")
+  done
+  MERGE=$(sub e1_merge merge.sbatch --dependency="afterany:$(IFS=:; echo "${TRAINS[*]}")")
+fi
+SMOKE=1; S2=$(sub e2_smoke e2.sbatch --time=01:00:00 ${SMOKE_ID:+--dependency=afterok:$SMOKE_ID}); SMOKE=0
 OUTNAME="e2_$EV_INPUT"; SEEDS=()
 for s in 0 1 2; do ONLY_SEED=$s; id=$(sub "e2_seed$s" e2.sbatch --dependency="afterok:$S2") && SEEDS+=("$id"); done
 ONLY_SEED=""
