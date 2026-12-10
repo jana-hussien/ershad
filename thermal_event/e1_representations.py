@@ -450,8 +450,9 @@ class Hybrid(nn.Module):
     def __init__(self, event_net):
         super().__init__()
         self.thermal, self.event = ZoneNet(1, TH_W, TH_S, view="thermal"), event_net
+        d_event = event_net.head.in_features             # 64 x 6 for the E1 CNNs, 576 x 6 for MobileNetV3
         self.thermal.head, self.event.head = nn.Identity(), nn.Identity()
-        self.head = nn.Linear(64 * 6 + 64 * 6, N_Z * N_C)
+        self.head = nn.Linear(TH_W[-1] * 6 + d_event, N_Z * N_C)
 
     @property
     def spike_rate(self):
@@ -473,6 +474,48 @@ def e1(rec, key):
     return rec["e1"][key]
 
 
+# ---- Rawan's additions (from her DeepNet E1 run, marked [added] in her code): density-normalised counts
+# and MobileNetV3-Small as the event network. Kept as she wrote them; only MobileNetZone gained `view`
+# and embed() so it works with the per-sensor zones (registration.py) and the fusion models.
+NORM_EVENTS = 50_000  # [added] count_*_norm: every sample is rescaled to this many events (as fixed_n_50k)
+
+
+def count_norm(c):
+    """[added] torch: count image rescaled so every sample holds NORM_EVENTS events, then log scale.
+    Same time window as count_*, but the event density no longer depends on the scene; tests whether
+    that is why fixed_n_* beats count_40."""
+    c = c.float()
+    total = c.flatten(1).sum(1).clamp(min=1).view(-1, 1, 1, 1)
+    return torch.log1p(c * (NORM_EVENTS / total)) / R.EVENT_SCALE
+
+
+def count_norm_3ch(c):
+    """[added] count_norm, plus a third channel = darker + brighter, so the 2-channel event image fits
+    an ImageNet network's 3-channel first layer without changing that layer."""
+    x = count_norm(c)
+    return torch.cat([x, x.sum(1, keepdim=True)], 1)
+
+
+class MobileNetZone(nn.Module):
+    """[added] Torchvision MobileNetV3-Small with its ImageNet weights, unchanged up to the last feature
+    map. Only the ending is replaced: instead of global average pooling + the 1000-class classifier,
+    the E1 zone head (average over the same 2x3 grid as ZoneNet, then one linear layer)."""
+
+    def __init__(self, view="event"):
+        super().__init__()
+        from torchvision.models import MobileNet_V3_Small_Weights, mobilenet_v3_small
+        net = mobilenet_v3_small(weights=MobileNet_V3_Small_Weights.IMAGENET1K_V1)
+        self.features = net.features                      # 576 channels at 1/32 resolution
+        self.head = nn.Linear(576 * 6, N_Z * N_C)
+        self.view = view
+
+    def embed(self, x):
+        return grid_pool(self.features(x), self.view)
+
+    def forward(self, x):
+        return self.head(self.embed(x)).view(-1, N_Z, N_C)
+
+
 def same(x):
     return x.float()
 
@@ -488,6 +531,13 @@ for ms in (40, 80, 120, 240):
     spec(f"count_{ms}", "E1", lambda: ZoneNet(2, EV_W, EV_S),
          lambda rec, idx, rng, n=ms // 40: R.count_window(rec["hist"][idx], n), R.log_counts,
          "2 × 240 × 320", "40 ms cache")
+for ms in (40, 240):  # [added, Rawan] same windows, density-normalised (count_norm)
+    spec(f"count_{ms}_norm", "E1", lambda: ZoneNet(2, EV_W, EV_S),
+         lambda rec, idx, rng, n=ms // 40: R.count_window(rec["hist"][idx], n), count_norm,
+         "2 × 240 × 320", "40 ms cache")
+spec("mnv3s_count_40_norm", "E1", MobileNetZone,  # [added, Rawan] run B: same input as count_40_norm, standard network
+     lambda rec, idx, rng: R.count_window(rec["hist"][idx], 1), count_norm_3ch,
+     "3 × 240 × 320 (MobileNetV3-Small, ImageNet)", "40 ms cache")
 spec("stacked_6x40", "E1", lambda: ZoneNet(12, EV_W, EV_S),
      lambda rec, idx, rng: R.stack_bins(rec["hist"][idx], 6), R.log_counts, "12 × 240 × 320", "40 ms cache")
 spec("voxel_6", "E1", lambda: ZoneNet(R.VOXEL_BINS, EV_W, EV_S),

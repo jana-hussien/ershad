@@ -208,6 +208,8 @@ Numbers and why:
 - **Coverage channel**: event features are 0 where the event camera sees nothing; the channel says so.
 - **3 seeds**, E1's recipe unchanged (30 epochs, AdamW 1e-3, cosine, batch 32, class weights; flips off when registered), 10 s bootstrap blocks.
 
+**Round 2** (`deepnet/run_e2_round2.sh`): `thermal_matched` (thermal only, widths 23/45/90/90/90, 199 k parameters = the fusion models' size) is added to every run, and E2 also runs with `count_40_norm` and with `--event-net mnv3`: Rawan's MobileNetV3-Small event network from her E1 run (her `count_norm`, `count_norm_3ch` and `MobileNetZone`, merged into `e1_representations.py` and credited there). MobileNetV3 is itself a learned downsampler, so with it learned-down and common-grid become one model (`e2_mnv3_place`: its last map placed on thermal's 6 × 8), MSAD joins its stride 8 / 16 / 32 stages (`e2_mnv3_msad`), and shrink-at-input does not apply; its thermal control is 1.1 M parameters (widths 53/106/211/211/211).
+
 Parameters: thermal 102 k; shrink, common grid, inflate 200 k; resizer 207 k; zone concat 204 k; MSAD 249 k; learned-down 266 k (its 5 × 5 layer alone has 102 k).
 
 ```bash

@@ -88,10 +88,11 @@ class ConcatFusion(nn.Module):
     concatenated (+ coverage), then conv(129 -> 64) and the zone head over the thermal view's zones.
     The shared conv takes the place of the thermal CNN's fifth layer (64 -> 64, stride 1)."""
 
-    def __init__(self, event_branch, event_view):
+    def __init__(self, event_branch, event_view, ev_ch=None):
         super().__init__()
         self.thermal, self.event, self.event_view = thermal_stem(), event_branch, event_view
-        self.fuse = cbr(TH_W[JOIN_LAYERS - 1] + EV_W[JOIN_LAYERS - 1] + 1, TH_W[JOIN_LAYERS])
+        ev_ch = ev_ch or EV_W[JOIN_LAYERS - 1]
+        self.fuse = cbr(TH_W[JOIN_LAYERS - 1] + ev_ch + 1, TH_W[JOIN_LAYERS])
         # joining at 12 x 16: E1's fourth thermal layer follows the join, so the depth stays 5
         self.after = cbr(TH_W[3], TH_W[4], TH_S[3]) if JOIN_LAYERS == 3 else nn.Identity()
         self.head = nn.Linear(TH_W[4] * 6, N_Z * N_C)
@@ -199,6 +200,52 @@ class InflateThermal(nn.Module):
         return self.head(grid_pool(self.fuse(f), "event")).view(-1, N_Z, N_C)
 
 
+# ---------------------------------------------------------------- MobileNetV3 event branch (--event-net mnv3)
+# Rawan's E1 network (MobileNetV3-Small, ImageNet weights, input count_norm_3ch) as the event side. It is
+# itself a learned downsampler (stride 32), so with it "learned downsampling" and "common grid" collapse
+# into one model (its last map placed on thermal's 6 x 8), and "shrink at input" does not apply (a
+# 24 x 32 input would vanish at stride 32). Kept: that model, MSAD (its stride 8 / 16 / 32 stages joined
+# at 24 x 32 / 12 x 16 / 6 x 8) and zone concat.
+
+def mnv3_features():
+    return E1.MobileNetZone().features
+
+
+class MNV3Place(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.f = mnv3_features()                        # 576 channels, stride 32 (8 x 10 on M2DGR)
+
+    def forward(self, x):
+        return self.f(x)
+
+
+class MNV3MSAD(nn.Module):
+    """MSAD with MobileNetV3's stages: stride 8 (24 ch, 30 x 40) -> thermal 24 x 32; stride 16 (48 ch,
+    15 x 20) -> 12 x 16; stride 32 (576 ch, 8 x 10) -> 6 x 8. Each placed on thermal's grid + coverage."""
+
+    def __init__(self):
+        super().__init__()
+        f = mnv3_features()
+        self.s8, self.s16, self.s32 = f[:4], f[4:9], f[9:]
+        w = TH_W
+        self.t1, self.t2 = cbr(1, w[0], 1), cbr(w[0] + 24 + 1, w[1], 2)
+        self.t3, self.t4 = cbr(w[1], w[2], 1), cbr(w[2] + 48 + 1, w[3], 2)
+        self.fuse = cbr(w[3] + 576 + 1, w[4])
+        self.head = nn.Linear(w[4] * 6, N_Z * N_C)
+
+    def forward(self, x):
+        th, ev = x
+        e8 = self.s8(ev); e16 = self.s16(e8); e32 = self.s32(e16)
+        t = self.t2(join(self.t1(th), e8, "event"))
+        t = self.t4(join(self.t3(t), e16, "event"))
+        return self.head(grid_pool(self.fuse(join(t, e32, "event")), "thermal")).view(-1, N_Z, N_C)
+
+
+# thermal-only controls with the fusion models' parameter count: ~200 k (E1 CNN fusion), ~1.1 M (MobileNetV3)
+TH_MATCHED = {"zonenet": (23, 45, 90, 90, 90), "mnv3": (53, 106, 211, 211, 211)}
+
+
 # ---------------------------------------------------------------- inputs
 
 _SHRINK = {}
@@ -235,11 +282,27 @@ def shrink_np(x, rec, keys, out_hw=(24, 32)):
     return out.reshape(n, c, *out_hw)
 
 
-def register(event_input):
+def register(event_input, event_net="zonenet"):
     """Add the E2 models to E1's SPECS so E1's train_predict / cost / batches handle them unchanged."""
     if event_input not in SPECS:
         raise SystemExit(f"unknown --event-input {event_input}; choose an E1 input from {list(SPECS)}")
     base = SPECS[event_input]
+    w = TH_MATCHED[event_net]
+    E1.spec("thermal_matched", "reference", lambda: ZoneNet(1, w, TH_S, view="thermal"), E1.thermal_raw,
+            E1.same, f"1 × 24 × 32 (widths {', '.join(map(str, w))})", "40 ms cache")
+    if event_net == "mnv3":
+        if not isinstance(base["net"](), E1.MobileNetZone):
+            raise SystemExit("--event-net mnv3 needs a MobileNetV3 input, e.g. --event-input mnv3s_count_40_norm")
+        both = lambda rec, idx, rng: (E1.thermal_raw(rec, idx, rng), base["build"](rec, idx, rng))
+        prep = lambda x: (x[0].float(), base["prep"](x[1]))
+        shp, src = base["shape"], base["source"]
+        for name, net in (("e2_zone_concat", lambda: E1.Hybrid(E1.MobileNetZone())),
+                          ("e2_mnv3_place", lambda: ConcatFusion(MNV3Place(), "event", ev_ch=576)),
+                          ("e2_mnv3_msad", MNV3MSAD)):
+            E1.spec(name, "reference" if name == "e2_zone_concat" else "E2", net, both, prep, f"thermal + {shp}", src)
+            E1.E1_KEYS[name] = []
+        return [event_input, "thermal", "thermal_x2", "thermal_matched", "e2_zone_concat", "e2_mnv3_place",
+                "e2_mnv3_msad"]
     if base["graph"] or not isinstance(base["net"](), ZoneNet):
         raise SystemExit(f"{event_input} is not an image input; E2 needs a CNN input (E1's winners are)")
     ch = base["net"]().features[0][0].in_channels
@@ -265,7 +328,7 @@ def register(event_input):
             ("e2_zone_concat", lambda: E1.Hybrid(base["net"]()), both, f"thermal + {shp}")):
         E1.spec(name, "reference" if name == "e2_zone_concat" else "E2", net, build, prep, shape, src)
         E1.E1_KEYS[name] = keys
-    return [event_input, "thermal", "thermal_x2", "e2_zone_concat", "e2_shrink_input", "e2_learned_down",
+    return [event_input, "thermal", "thermal_x2", "thermal_matched", "e2_zone_concat", "e2_shrink_input", "e2_learned_down",
             "e2_resizer", "e2_msad", "e2_common_grid", "e2_inflate_thermal"]
 
 
@@ -281,8 +344,9 @@ def report(out, recs, models, ev_name, t, P, rows_all, groups, costs, args, seed
         # oracle: per zone, the thermal model's answer if it is right, else the event model's
         preds["oracle"] = [np.where(a.argmax(-1) == t, a.argmax(-1), b.argmax(-1))
                            for a, b in zip(P["thermal"], P[ev_name])]
-    order = ["majority", "thermal", "thermal_x2", ev_name, "late average", "oracle", "e2_zone_concat",
-             "e2_shrink_input", "e2_learned_down", "e2_resizer", "e2_msad", "e2_common_grid", "e2_inflate_thermal"]
+    order = ["majority", "thermal", "thermal_x2", "thermal_matched", ev_name, "late average", "oracle", "e2_zone_concat",
+             "e2_shrink_input", "e2_learned_down", "e2_resizer", "e2_msad", "e2_common_grid", "e2_inflate_thermal",
+             "e2_mnv3_place", "e2_mnv3_msad"]
     order = [m for m in order if m in preds]
     res, boots = {}, {}
     for m in order:
@@ -375,6 +439,9 @@ def main():
     ap.add_argument("--recordings", default="")
     ap.add_argument("--max-samples", type=int, default=0)
     ap.add_argument("--smoke", action="store_true", help="1 seed, 1 epoch, 24 samples per recording")
+    ap.add_argument("--event-net", choices=("zonenet", "mnv3"), default="zonenet",
+                    help="event network: E1's CNN layers, or Rawan's MobileNetV3-Small (then --event-input "
+                    "defaults to mnv3s_count_40_norm)")
     ap.add_argument("--join", choices=("6x8", "12x16"), default="6x8",
                     help="where the single-join models join (ablation; MSAD and inflate_thermal are unchanged)")
     ap.add_argument("--only-seed", type=int, default=-1,
@@ -388,7 +455,9 @@ def main():
         args.seeds, args.epochs, args.max_samples = 1, 1, args.max_samples or 24
     global JOIN_LAYERS
     JOIN_LAYERS = 3 if args.join == "12x16" else 4
-    all_models = register(args.event_input)
+    if args.event_net == "mnv3" and args.event_input == "fixed_n_200k":
+        args.event_input = "mnv3s_count_40_norm"
+    all_models = register(args.event_input, args.event_net)
     models = all_models if args.models == "all" else [m for m in all_models if m in args.models.split(",")]
     if SPECS[args.event_input]["source"] == "bag" and not args.e1_cache:
         raise SystemExit(f"{args.event_input} is built from the bags: pass --e1-cache")
