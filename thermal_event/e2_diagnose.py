@@ -104,7 +104,7 @@ def main():
     cfg = json.loads((out / "config.json").read_text())
     ev = args.event or cfg["event_input"]
     fused = [m for m in cfg["models"] if m.startswith("e2_")]
-    truth, folds, order, seeds, preds = load(out, ["thermal", ev] + fused)
+    truth, folds, order, seeds, preds = load(out, ["thermal", "thermal_x2", ev] + fused)
     print(f"{out.name}: {len(truth)} samples x 3 zones, folds {order}, seeds {seeds}\n")
 
     pt, pe = preds["thermal"], preds[ev]
@@ -150,6 +150,8 @@ def main():
             p = preds[m]
             print(f"   {m:20s} {np.mean(p == pt):16.3f} {np.mean(p == pe):15.3f} {macro_f1(truth.ravel(), p.ravel()):9.3f}")
     print(f"   {'(events vs thermal)':20s} {np.mean(pe == pt):16.3f}")
+    if "thermal_x2" in preds:
+        print(f"   {'(thermal_x2, baseline)':20s} {np.mean(preds['thermal_x2'] == pt):16.3f}   <- two thermal-only models agree this often")
     print("\nNote: predictions.csv holds seed 0's answers; parts 1 and 3 use seed 0, part 2 averages all seeds.")
 
 
