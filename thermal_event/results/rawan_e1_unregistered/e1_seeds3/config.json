@@ -1,0 +1,25 @@
+{
+ "cache": "/data1/relghali/e1_run/cache",
+ "e1_cache": "/data1/relghali/e1_run/e1",
+ "out": "/data1/relghali/e1_run/results/e1_seeds3",
+ "seeds": 3,
+ "epochs": 30,
+ "split": "place",
+ "every": 1,
+ "models": [
+  "count_40",
+  "count_40_norm",
+  "count_240_norm",
+  "fixed_n_50k",
+  "fixed_n_200k",
+  "fixed_n_800k",
+  "voxel5_norm",
+  "voxel_6",
+  "snn_voxel5"
+ ],
+ "skip": "",
+ "recordings": "",
+ "max_samples": 0,
+ "smoke": false,
+ "device": "cuda"
+}
