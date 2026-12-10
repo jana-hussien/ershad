@@ -1,0 +1,5 @@
+model,clear,person,furniture,other
+majority,0.7981,0.0000,0.0000,0.0000
+count_40,0.6193,0.1860,0.1718,0.2287
+count_40_norm,0.6444,0.2298,0.2153,0.2363
+mnv3s_count_40_norm,0.7790,0.1742,0.2697,0.2317
