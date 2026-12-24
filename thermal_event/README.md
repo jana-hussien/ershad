@@ -12,7 +12,7 @@ The file names use the numbering from the initial experiment (25/10 slides), not
 | E1 (`e1_e2.py`) | Thermal alone, events alone | Baselines |
 | E2 (`e1_e2.py`) | Late blend: average the two sensors' predictions | "Late average" baseline, and late fusion in E3 |
 
-The new E1 (event representation) is `e1_representations.py`; see [E1](#e1-event-representation) below. The new E2 (resolution) is `e2_resolution.py`; see [E2](#e2-the-resolution-problem) and [Registration](#registration-zones-and-joins-from-the-cameras-geometry). Nothing for the new E3 (fusion method) exists yet. The plan itself is in [`../experimental_plan/main.tex`](../experimental_plan/main.tex); the E1 list there is older than the 15/11 slides, which this code follows.
+The new E1 (event representation) is `e1_representations.py`; see [E1](#e1-event-representation) below. The new E2 (resolution) is `e2_resolution.py`; see [E2](#e2-the-resolution-problem) and [Registration](#registration-zones-and-joins-from-the-cameras-geometry). The new E3 (fusion method) is `e3_fusion.py` (Rawan): early / mid (concat, add, scalar gate, channel gate, attention) / late (average, learned blend), on top of E2's winner; the E1 and E2 winners are placeholders in its "PLUG IN THE WINNERS" block until those results are in. DeepNet: `deepnet/run_e3.sh`. The plan itself is in [`../experimental_plan/main.tex`](../experimental_plan/main.tex); the E1 list there is older than the 15/11 slides, which this code follows.
 
 ## What's in this folder
 
